@@ -1,18 +1,12 @@
 //! Plugin configuration: where the target Nginx Proxy Manager lives and how
 //! to authenticate against it.
 //!
-//! The two values (`base_url`, `api_key`) are stored in the plugin's own
-//! settings namespace (`peckboard_get/set_plugin_setting`). They get there in
-//! one of three ways:
-//!
-//! - the operator edits them in Peckboard's Settings UI (Plugins →
-//!   nginx-manager → Settings) — the manifest declares both fields, and the
-//!   form writes the same settings rows read here;
-//! - the operator puts them in Peckboard's `config.json` under
-//!   `plugins.nginx-manager.config` — the plugin's `init` export seeds the
-//!   settings from that block on every (re)start, so the file wins; or
-//! - a session calls the `npm_configure` tool (convenient, but the key then
-//!   passes through the chat transcript).
+//! The two values (`base_url`, `api_key`) are plugin settings the operator
+//! edits in Peckboard's Settings UI (Plugins → nginx-manager → Settings).
+//! `base_url` names the only origin the plugin's network grant reaches and
+//! `api_key` is a secret, so both are written only through the admin
+//! settings API: the plugin reads them (`get-plugin-setting`) and never
+//! writes them. Peckboard's `config.json` no longer seeds them.
 
 use crate::host::{HostFn, call_host};
 
@@ -65,13 +59,7 @@ pub fn load() -> Result<Config, String> {
     let base_url = get_setting("base_url")?.unwrap_or_default();
     let api_key = get_setting("api_key")?.unwrap_or_default();
     if base_url.trim().is_empty() || api_key.trim().is_empty() {
-        return Err(
-            "nginx-manager is not configured. Set the Nginx Proxy Manager URL and API key in \
-             Settings → Plugins → nginx-manager, or set base_url (e.g. \"http://192.168.1.10:81\") \
-             and api_key (an NPM API key, \"npm_…\") with the npm_configure tool, or put them in \
-             Peckboard's config.json under plugins.nginx-manager.config and restart."
-                .to_string(),
-        );
+        return Err(NOT_CONFIGURED.to_string());
     }
     Ok(Config {
         base_url: base_url.trim().to_string(),
@@ -88,14 +76,10 @@ pub fn get_setting(key: &str) -> Result<Option<String>, String> {
         Some(v) => Some(v.to_string()),
     })
 }
-
-pub fn set_setting(key: &str, value: &str) -> Result<(), String> {
-    call_host(
-        HostFn::SetPluginSetting,
-        &serde_json::json!({ "key": key, "value": value }),
-    )?;
-    Ok(())
-}
+/// Where the connection is configured, for an unconfigured plugin.
+pub const NOT_CONFIGURED: &str = "nginx-manager is not configured. Configure this in Settings: an \
+     operator sets the Nginx Proxy Manager URL (base_url, e.g. \"http://192.168.1.10:81\") and \
+     API key (api_key, an NPM API key \"npm_…\") in Settings → Plugins → nginx-manager.";
 
 #[cfg(test)]
 mod tests {

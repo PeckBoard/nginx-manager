@@ -1,6 +1,6 @@
 //! A minimal MCP client speaking Streamable HTTP against the Nginx Proxy
-//! Manager endpoint (`POST <base_url>/api/mcp`), built on the
-//! `peckboard_http_request` host function.
+//! Manager endpoint (`POST <base_url>/api/mcp`), built on the host's
+//! `http-request` function.
 //!
 //! The NPM server (the `@modelcontextprotocol/sdk` `StreamableHTTPServerTransport`)
 //! is strict about the dance:
@@ -18,9 +18,11 @@
 //! plain JSON or as an SSE stream with the response message in a `data:`
 //! line — [`parse_sse_message`] handles the latter.
 //!
-//! The WASM instance lives across tool invocations, so the negotiated session
-//! is cached in a static and reused until the configuration changes, the
-//! server forgets it, or the plugin shuts down.
+//! A component instance lives across tool invocations, so the negotiated
+//! session is cached in a static and reused until the configuration changes,
+//! the server forgets it, or the instance goes away. The cache is per
+//! instance: the manifest keeps `concurrency` at 1, and an instance the host
+//! discards (a missed deadline) simply re-initialises on its next call.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -136,7 +138,7 @@ fn decode_reply(
     if status == 401 || status == 403 {
         return Err(format!(
             "NPM rejected the API key ({status}). Check it exists, is not expired, and has the \
-             scopes you need (npm_configure to update it)."
+             scopes you need (an operator updates it in Settings → Plugins → nginx-manager)."
         ));
     }
     // The SDK answers a stale/unknown session with 400/404 before any body
@@ -144,7 +146,7 @@ fn decode_reply(
     if (status == 400 || status == 404) && body.to_ascii_lowercase().contains("session") {
         return Ok(Reply::Expired);
     }
-    if status == 202 || (status >= 200 && status < 300 && body.trim().is_empty()) {
+    if status == 202 || ((200..300).contains(&status) && body.trim().is_empty()) {
         return Ok(Reply::Accepted);
     }
     let message = if content_type.contains("text/event-stream") {

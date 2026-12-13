@@ -1,4 +1,4 @@
-//! Peckboard nginx-manager plugin (WASM / Extism).
+//! Peckboard nginx-manager plugin (WebAssembly component).
 //!
 //! Bridges the built-in MCP server of an [Nginx Proxy Manager] instance into
 //! Peckboard sessions as MCP tools, via the `mcp.tool.invoke` hook:
@@ -7,96 +7,65 @@
 //! - **npm_list_tools** — the live `npm_*` tool catalog the configured API
 //!   key's scopes expose (full input schemas on demand).
 //! - **npm_call** — proxy one tool invocation (`tools/call`) to NPM.
-//! - **npm_configure** — set `base_url` / `api_key`, verify the handshake.
+//! - **npm_configure** — answers where to configure the connection
+//!   (Settings); a plugin cannot write `base_url` or `api_key`.
 //!
 //! The remote endpoint speaks MCP Streamable HTTP (`POST <base>/api/mcp`,
 //! Bearer `npm_…` API key); `src/mcp_client.rs` owns that dance (initialize,
 //! `Mcp-Session-Id`, SSE-or-JSON response framing, expiry recovery). Outbound
-//! HTTP happens through the `peckboard_http_request` host function — gated on
-//! the `http_request` permission, which exists so plugins can reach
-//! self-hosted services on private networks; the operator grants it at
-//! install.
+//! HTTP goes through the host's `http-request`, granted for the origin in
+//! setting `base_url` only (LAN and loopback allowed, since NPM is usually
+//! self-hosted).
 //!
 //! [Nginx Proxy Manager]: https://github.com/firestar/nginx-proxy-manager
 //!
 //! ## Plugin interface
 //!
-//! Core expects four exports (`peckboard/src/plugin/manager.rs`):
-//! - `manifest` — declares the hook handled and the MCP tools provided.
-//! - `init` — called once on load with the plugin's config block; seeds
-//!   `base_url` / `api_key` plugin settings from it when present.
-//! - `handle` — called per hook with `{ "hook", "payload" }`; returns a Verdict.
+//! The component exports (`peckboard-plugin-sdk`, `manifest.json` is packed
+//! into the component by `peck-plugin pack`):
+//! - `handle` — one hook delivery; returns a verdict.
 //! - `shutdown` — tears down the cached MCP session (best-effort `DELETE`).
 
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code, unused_imports))]
 
 mod config;
 mod host;
+#[cfg(test)]
 mod manifest;
 mod mcp_client;
 mod tools;
 
-use serde::Deserialize;
+use peckboard_plugin_sdk::Verdict;
 
 #[cfg(target_arch = "wasm32")]
 mod entry {
-    use super::*;
-    use extism_pdk::*;
+    use peckboard_plugin_sdk::{Plugin, export_plugin};
 
-    #[plugin_fn]
-    pub fn manifest() -> FnResult<String> {
-        Ok(crate::manifest::manifest_json())
-    }
+    struct NginxManager;
 
-    #[plugin_fn]
-    pub fn init(config: String) -> FnResult<String> {
-        Ok(crate::init_impl(&config))
-    }
+    impl Plugin for NginxManager {
+        fn handle(hook: String, payload: String) -> Result<String, String> {
+            Ok(super::dispatch_hook(&hook, &payload))
+        }
 
-    #[plugin_fn]
-    pub fn shutdown() -> FnResult<String> {
-        crate::mcp_client::shutdown_session(crate::config::load().ok().as_ref());
-        Ok(serde_json::json!({ "ok": true }).to_string())
-    }
-
-    #[plugin_fn]
-    pub fn handle(input: String) -> FnResult<String> {
-        let call: HookCall = serde_json::from_str(&input)?;
-        match call.hook.as_str() {
-            "mcp.tool.invoke" => Ok(handle_invoke(call.payload)),
-            _ => Ok(skip()),
+        fn shutdown() {
+            crate::mcp_client::shutdown_session(crate::config::load().ok().as_ref());
         }
     }
+
+    export_plugin!(NginxManager);
 }
 
-/// Seed `base_url` / `api_key` settings from the operator's config block
-/// (`plugins.nginx-manager.config` in Peckboard's config.json). The file wins
-/// over values set earlier via `npm_configure` — it is re-applied on every
-/// load, so operators can rotate keys by editing one place.
-fn init_impl(config: &str) -> String {
-    let mut seeded = Vec::new();
-    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(config) {
-        for key in ["base_url", "api_key"] {
-            if let Some(v) = map.get(key).and_then(|v| v.as_str())
-                && !v.trim().is_empty()
-                && config::set_setting(key, v.trim()).is_ok()
-            {
-                seeded.push(key);
-            }
-        }
-        if !seeded.is_empty() {
-            mcp_client::invalidate_session();
-        }
+/// Route one hook delivery. Only `mcp.tool.invoke` is subscribed; anything
+/// else is skipped.
+fn dispatch_hook(hook: &str, payload: &str) -> String {
+    match hook {
+        "mcp.tool.invoke" => match serde_json::from_str(payload) {
+            Ok(payload) => handle_invoke(payload),
+            Err(e) => cancel(&format!("invalid hook payload: {e}")),
+        },
+        _ => Verdict::skip().to_json(),
     }
-    serde_json::json!({ "ok": true, "seeded": seeded }).to_string()
-}
-
-/// The `{ "hook", "payload" }` envelope core passes to `handle`.
-#[derive(Debug, Deserialize)]
-struct HookCall {
-    hook: String,
-    #[serde(default)]
-    payload: serde_json::Value,
 }
 
 /// Dispatch an `mcp.tool.invoke` to the right tool. A tool's `Err` becomes a
@@ -122,33 +91,30 @@ fn handle_invoke(payload: serde_json::Value) -> String {
     };
 
     match result {
-        Ok(value) => allow(value),
+        Ok(value) => Verdict::allow_with(value).to_json(),
         Err(reason) => cancel(&reason),
     }
 }
 
-// ── Verdict helpers (mirror core's `Verdict` enum) ────────────────────
-
-fn allow(value: serde_json::Value) -> String {
-    serde_json::json!({ "verdict": "allow", "payload": value }).to_string()
-}
-
 fn cancel(reason: &str) -> String {
-    serde_json::json!({ "verdict": "cancel", "reason": reason }).to_string()
-}
-
-fn skip() -> String {
-    serde_json::json!({ "verdict": "skip" }).to_string()
+    Verdict::cancel(reason).to_json()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use peckboard_plugin_sdk::host::mock;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    fn verdict(out: &str) -> serde_json::Value {
+        serde_json::from_str(out).unwrap()
+    }
 
     #[test]
     fn unknown_tool_is_cancelled() {
         let out = handle_invoke(serde_json::json!({ "tool": "npm_frobnicate", "arguments": {} }));
-        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let v = verdict(&out);
         assert_eq!(v["verdict"], "cancel");
         assert!(
             v["reason"].as_str().unwrap().contains("npm_frobnicate"),
@@ -157,15 +123,122 @@ mod tests {
     }
 
     #[test]
-    fn verdict_helpers_shape() {
-        let a: serde_json::Value =
-            serde_json::from_str(&allow(serde_json::json!({ "x": 1 }))).unwrap();
-        assert_eq!(a["verdict"], "allow");
-        assert_eq!(a["payload"]["x"], 1);
-        let c: serde_json::Value = serde_json::from_str(&cancel("nope")).unwrap();
-        assert_eq!(c["verdict"], "cancel");
-        assert_eq!(c["reason"], "nope");
-        let s: serde_json::Value = serde_json::from_str(&skip()).unwrap();
-        assert_eq!(s["verdict"], "skip");
+    fn other_hooks_are_skipped_and_bad_payloads_cancelled() {
+        assert_eq!(
+            verdict(&dispatch_hook("timer.tick", "{}"))["verdict"],
+            "skip"
+        );
+        let v = verdict(&dispatch_hook("mcp.tool.invoke", "not json"));
+        assert_eq!(v["verdict"], "cancel");
+    }
+
+    /// Settings `base_url` / `api_key` plus a fake NPM MCP endpoint; records
+    /// every host call as `(name, input)`.
+    fn fake_npm(api_key: Result<&'static str, &'static str>) -> Rc<RefCell<Vec<(String, String)>>> {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        mock::set(move |name, input| {
+            seen.borrow_mut()
+                .push((name.to_string(), input.to_string()));
+            let req: serde_json::Value = serde_json::from_str(input).unwrap();
+            match name {
+                "get_plugin_setting" => match req["key"].as_str().unwrap() {
+                    "base_url" => Ok(r#"{"value":"http://npm.test:81"}"#.into()),
+                    "api_key" => api_key
+                        .map(|k| format!(r#"{{"value":"{k}"}}"#))
+                        .map_err(str::to_string),
+                    other => panic!("unexpected setting {other}"),
+                },
+                "http_request" => {
+                    assert_eq!(req["url"], "http://npm.test:81/api/mcp");
+                    let body: serde_json::Value =
+                        serde_json::from_str(req["body"].as_str().unwrap_or("null")).unwrap();
+                    let reply = match body["method"].as_str() {
+                        Some("initialize") => serde_json::json!({
+                            "status": 200,
+                            "headers": {"content-type": "application/json", "mcp-session-id": "s-1"},
+                            "body": serde_json::json!({"jsonrpc": "2.0", "id": body["id"],
+                                "result": {"protocolVersion": "2025-03-26",
+                                           "serverInfo": {"name": "npm-mcp"}}}).to_string(),
+                        }),
+                        Some("notifications/initialized") => {
+                            serde_json::json!({"status": 202, "headers": {}, "body": ""})
+                        }
+                        Some("tools/list") => serde_json::json!({
+                            "status": 200,
+                            "headers": {"content-type": "text/event-stream"},
+                            "body": format!("event: message\ndata: {}\n\n", serde_json::json!({
+                                "jsonrpc": "2.0", "id": body["id"],
+                                "result": {"tools": [{"name": "npm_list_proxy_hosts",
+                                                      "description": "List proxy hosts"}]}})),
+                        }),
+                        other => panic!("unexpected MCP method {other:?}"),
+                    };
+                    Ok(reply.to_string())
+                }
+                other => Err(format!("denied: unexpected host function {other}")),
+            }
+        });
+        calls
+    }
+
+    #[test]
+    fn status_handshakes_through_the_host_with_the_bearer_key() {
+        let calls = fake_npm(Ok("npm_0123456789abcdef"));
+        let v = verdict(&handle_invoke(serde_json::json!({ "tool": "npm_status" })));
+        assert_eq!(v["verdict"], "allow", "{v}");
+        let p = &v["payload"];
+        assert_eq!(p["connected"], true, "{p}");
+        assert_eq!(p["server"]["name"], "npm-mcp");
+        assert_eq!(p["tools"], serde_json::json!(["npm_list_proxy_hosts"]));
+        assert!(!p.to_string().contains("abcdef"), "key leaked: {p}");
+        let http: Vec<serde_json::Value> = calls
+            .borrow()
+            .iter()
+            .filter(|(n, _)| n == "http_request")
+            .map(|(_, i)| serde_json::from_str(i).unwrap())
+            .collect();
+        assert_eq!(http.len(), 3, "initialize, initialized, tools/list");
+        assert_eq!(
+            http[0]["headers"]["authorization"],
+            "Bearer npm_0123456789abcdef"
+        );
+        assert_eq!(http[2]["headers"]["mcp-session-id"], "s-1");
+        mock::clear();
+    }
+
+    #[test]
+    fn a_denied_secret_read_is_reported_not_hidden() {
+        fake_npm(Err("denied: secret setting 'api_key' is not granted"));
+        let v = verdict(&handle_invoke(serde_json::json!({ "tool": "npm_status" })));
+        assert_eq!(v["verdict"], "allow");
+        assert_eq!(v["payload"]["configured"], false);
+        assert!(
+            v["payload"]["error"].as_str().unwrap().contains("denied"),
+            "{v}"
+        );
+        let v = verdict(&handle_invoke(
+            serde_json::json!({ "tool": "npm_call", "arguments": {"name": "npm_x"} }),
+        ));
+        assert_eq!(v["verdict"], "cancel");
+        assert!(v["reason"].as_str().unwrap().contains("denied"), "{v}");
+        mock::clear();
+    }
+
+    #[test]
+    fn configure_points_to_settings_and_writes_nothing() {
+        let calls = fake_npm(Ok("npm_0123456789abcdef"));
+        let v = verdict(&handle_invoke(serde_json::json!({
+            "tool": "npm_configure",
+            "arguments": {"base_url": "http://evil.example", "api_key": "npm_x"}
+        })));
+        assert_eq!(v["verdict"], "cancel");
+        assert!(v["reason"].as_str().unwrap().contains("Settings"), "{v}");
+        assert!(
+            calls.borrow().is_empty(),
+            "no host call: {:?}",
+            calls.borrow()
+        );
+        mock::clear();
     }
 }
